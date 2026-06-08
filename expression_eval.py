@@ -158,10 +158,16 @@ def _eval_node(node: ast.AST, value: Any, data: Dict[str, Any]) -> Any:
             return float
         if name == "bool":
             return bool
+        if isinstance(data, dict) and name in data:
+            return data[name]
         raise ExpressionSecurityError(f"Undefined variable: {name}")
 
     if isinstance(node, ast.Attribute):
         obj = _eval_node(node.value, value, data)
+        if isinstance(obj, dict):
+            if node.attr in obj:
+                return obj[node.attr]
+            return None
         try:
             return getattr(obj, node.attr)
         except AttributeError:

@@ -1,1 +1,1 @@
-PROMPT 要求的字段路径表达（嵌套字段用点号 user.address.city、数组用下标 items[0].name）现在没生效。我 POST /api/v1/validate 传 rules 里写 "user.address.city": {...}、"items[0].name": {...}，data 里嵌套给了对应的值，返回的 errors 一直说这两个字段 required 没过，但实际上数据里值是存在的。看起来 validate_data 把 rules 直接当顶层 key 走 properties 匹配了，根本没解析点号和数组下标去做路径导航。错误信息里能拿到 user.address.city 这样的完整路径字符串，但校验时并没有真正按这个路径去 data 里取值比对。检查修复一下。
+字段路径规范上有问题，看起来是没解析点号和数组下标去做路径导航。错误信息里能拿到 user.address.city 这样的完整路径字符串，但校验时并没有真正按这个路径去 data 里取值比对。检查修复一下。

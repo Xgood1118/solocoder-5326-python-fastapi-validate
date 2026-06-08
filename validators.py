@@ -1,7 +1,7 @@
 import re
 import time
 from datetime import datetime, date
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlparse
 
 from expression_eval import safe_eval_expression, ExpressionError
@@ -11,6 +11,84 @@ from models import ValidationRule, ValidationErrorItem, RuleType, StringFormat
 
 DEFAULT_MAX_DEPTH = 20
 DEFAULT_VALIDATION_TIMEOUT = 30
+
+PathSegment = Union[str, int]
+
+
+def parse_path(path_str: str) -> List[PathSegment]:
+    if not path_str:
+        return []
+
+    segments: List[PathSegment] = []
+    current = ""
+    i = 0
+
+    while i < len(path_str):
+        c = path_str[i]
+
+        if c == ".":
+            if current:
+                segments.append(current)
+                current = ""
+            i += 1
+        elif c == "[":
+            if current:
+                segments.append(current)
+                current = ""
+            j = i + 1
+            while j < len(path_str) and path_str[j] != "]":
+                j += 1
+            if j < len(path_str):
+                index_str = path_str[i + 1:j]
+                try:
+                    segments.append(int(index_str))
+                except ValueError:
+                    segments.append(index_str)
+                i = j + 1
+            else:
+                i += 1
+        else:
+            current += c
+            i += 1
+
+    if current:
+        segments.append(current)
+
+    return segments
+
+
+def join_path(base: str, segment: Union[str, int]) -> str:
+    if isinstance(segment, int):
+        return f"{base}[{segment}]" if base else f"[{segment}]"
+    else:
+        return f"{base}.{segment}" if base else segment
+
+
+def get_value_by_path(data: Any, path: Union[str, List[PathSegment]]) -> Tuple[bool, Any]:
+    if isinstance(path, str):
+        segments = parse_path(path)
+    else:
+        segments = path
+
+    current = data
+    for seg in segments:
+        if isinstance(seg, int):
+            if isinstance(current, list) and 0 <= seg < len(current):
+                current = current[seg]
+            else:
+                return False, None
+        else:
+            if isinstance(current, dict) and seg in current:
+                current = current[seg]
+            else:
+                return False, None
+
+    return True, current
+
+
+def path_exists(data: Any, path: Union[str, List[PathSegment]]) -> bool:
+    exists, _ = get_value_by_path(data, path)
+    return exists
 
 
 class ValidationContext:
@@ -163,9 +241,13 @@ def validate_field(
     rule: ValidationRule,
     field_path: str,
     ctx: ValidationContext,
+    root_data: Optional[Any] = None,
     parent_data: Optional[Dict[str, Any]] = None,
 ) -> None:
     ctx.check_timeout()
+
+    if root_data is None:
+        root_data = value if isinstance(value, dict) else {}
 
     if value is None:
         if rule.nullable:
@@ -185,10 +267,10 @@ def validate_field(
             )
             return
 
-    _validate_by_type(value, rule, field_path, ctx)
+    _validate_by_type(value, rule, field_path, ctx, root_data)
 
     if rule.custom_expression:
-        _validate_custom_expression(value, rule, field_path, ctx, parent_data)
+        _validate_custom_expression(value, rule, field_path, ctx, root_data, parent_data)
 
 
 def _validate_by_type(
@@ -196,15 +278,16 @@ def _validate_by_type(
     rule: ValidationRule,
     field_path: str,
     ctx: ValidationContext,
+    root_data: Any = None,
 ) -> None:
     if isinstance(value, str):
         _validate_string(value, rule, field_path, ctx)
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
         _validate_number(value, rule, field_path, ctx)
     elif isinstance(value, list):
-        _validate_array(value, rule, field_path, ctx)
+        _validate_array(value, rule, field_path, ctx, root_data)
     elif isinstance(value, dict):
-        _validate_object(value, rule, field_path, ctx)
+        _validate_object(value, rule, field_path, ctx, root_data)
 
 
 def _validate_string(
@@ -307,6 +390,7 @@ def _validate_array(
     rule: ValidationRule,
     field_path: str,
     ctx: ValidationContext,
+    root_data: Any = None,
 ) -> None:
     if rule.min_items is not None and len(value) < rule.min_items:
         ctx.add_error(field_path, "array_min_length", "min_items", min_length=rule.min_items)
@@ -337,7 +421,7 @@ def _validate_array(
         try:
             for i, item in enumerate(value):
                 item_path = f"{field_path}[{i}]"
-                validate_field(item, rule.items, item_path, ctx, None)
+                validate_field(item, rule.items, item_path, ctx, root_data, None)
         finally:
             ctx.pop_depth()
 
@@ -355,7 +439,11 @@ def _validate_object(
     rule: ValidationRule,
     field_path: str,
     ctx: ValidationContext,
+    root_data: Any = None,
 ) -> None:
+    if root_data is None:
+        root_data = value
+
     if rule.properties is not None:
         ctx.push_depth()
         try:
@@ -365,60 +453,98 @@ def _validate_object(
 
                 if field_name not in value:
                     if field_rule.required:
-                        if not _check_dependency_skip(field_name, field_rule, rule, value, ctx, child_path):
+                        if not _check_dependency_skip(field_name, field_rule, rule, value, root_data, ctx, child_path, field_path):
                             ctx.add_error(child_path, "required", "required")
                     continue
 
-                validate_field(field_value, field_rule, child_path, ctx, value)
+                validate_field(field_value, field_rule, child_path, ctx, root_data, value)
 
             if rule.dependencies:
-                _validate_dependencies(value, rule.dependencies, field_path, ctx, rule)
+                _validate_dependencies(value, rule.dependencies, field_path, ctx, rule, root_data)
         finally:
             ctx.pop_depth()
+
+
+def _resolve_dependency_value(
+    dep_field: str,
+    local_data: Dict[str, Any],
+    root_data: Any,
+) -> Tuple[bool, Any]:
+    if "." in dep_field or "[" in dep_field:
+        return get_value_by_path(root_data, dep_field)
+    else:
+        if dep_field in local_data:
+            return True, local_data[dep_field]
+        else:
+            return get_value_by_path(root_data, dep_field)
 
 
 def _check_dependency_skip(
     field_name: str,
     field_rule: ValidationRule,
     object_rule: ValidationRule,
-    data: Dict[str, Any],
+    local_data: Dict[str, Any],
+    root_data: Any,
     ctx: ValidationContext,
     field_path: str,
+    object_path: str,
 ) -> bool:
     if not object_rule.dependencies:
         return False
 
     for dep in object_rule.dependencies:
         if dep.required_field == field_name:
-            dep_value = data.get(dep.field)
+            dep_field = dep.field
+            exists, dep_value = _resolve_dependency_value(dep_field, local_data, root_data)
+            if not exists:
+                dep_value = None
+
             if dep_value != dep.value:
                 return True
     return False
 
 
 def _validate_dependencies(
-    data: Dict[str, Any],
+    local_data: Dict[str, Any],
     dependencies: List[Any],
     field_path: str,
     ctx: ValidationContext,
     object_rule: ValidationRule,
+    root_data: Any = None,
 ) -> None:
+    if root_data is None:
+        root_data = local_data
+
     for dep in dependencies:
         dep_field = dep.field
         dep_value = dep.value
         required_field = dep.required_field
 
-        current_value = data.get(dep_field)
+        exists, current_value = _resolve_dependency_value(dep_field, local_data, root_data)
+        if not exists:
+            current_value = None
+
         if current_value == dep_value:
-            if required_field not in data or data[required_field] is None:
-                full_path = f"{field_path}.{required_field}" if field_path else required_field
-                ctx.add_error(
-                    full_path,
-                    "field_dependency",
-                    "dependencies",
-                    dep_field=dep_field,
-                    dep_value=str(dep_value),
-                )
+            if "." in required_field or "[" in required_field:
+                req_exists, req_value = get_value_by_path(root_data, required_field)
+                if not req_exists or req_value is None:
+                    ctx.add_error(
+                        required_field,
+                        "field_dependency",
+                        "dependencies",
+                        dep_field=dep_field,
+                        dep_value=str(dep_value),
+                    )
+            else:
+                if required_field not in local_data or local_data[required_field] is None:
+                    full_path = f"{field_path}.{required_field}" if field_path else required_field
+                    ctx.add_error(
+                        full_path,
+                        "field_dependency",
+                        "dependencies",
+                        dep_field=dep_field,
+                        dep_value=str(dep_value),
+                    )
 
 
 def _validate_date(
@@ -455,13 +581,14 @@ def _validate_custom_expression(
     rule: ValidationRule,
     field_path: str,
     ctx: ValidationContext,
-    parent_data: Optional[Dict[str, Any]],
+    root_data: Any = None,
+    parent_data: Optional[Dict[str, Any]] = None,
 ) -> None:
     try:
         result = safe_eval_expression(
             rule.custom_expression or "",
             value=value,
-            data=parent_data or {},
+            data=root_data if root_data is not None else (parent_data or {}),
         )
         if not result:
             ctx.add_error(
