@@ -1,0 +1,523 @@
+import re
+import time
+from datetime import datetime, date
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+from expression_eval import safe_eval_expression, ExpressionError
+from i18n import get_message
+from models import ValidationRule, ValidationErrorItem, RuleType, StringFormat
+
+
+DEFAULT_MAX_DEPTH = 20
+DEFAULT_VALIDATION_TIMEOUT = 30
+
+
+class ValidationContext:
+    def __init__(
+        self,
+        language: str = "zh",
+        max_depth: int = DEFAULT_MAX_DEPTH,
+        timeout: float = DEFAULT_VALIDATION_TIMEOUT,
+    ):
+        self.language = language
+        self.max_depth = max_depth
+        self.timeout = timeout
+        self.start_time = time.time()
+        self.errors: List[ValidationErrorItem] = []
+        self._depth = 0
+
+    def add_error(self, field: str, code: str, rule: Optional[str] = None, **kwargs):
+        message = get_message(code, self.language, **kwargs)
+        self.errors.append(ValidationErrorItem(field=field, code=code, message=message, rule=rule))
+
+    def check_timeout(self):
+        if time.time() - self.start_time > self.timeout:
+            raise TimeoutError("Validation timeout")
+
+    def push_depth(self):
+        self._depth += 1
+        if self._depth > self.max_depth:
+            raise ValueError(f"Max depth exceeded: {self.max_depth}")
+
+    def pop_depth(self):
+        self._depth -= 1
+
+
+def get_type_name(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def check_type(value: Any, expected_type: RuleType) -> bool:
+    if expected_type == RuleType.ANY:
+        return True
+    if expected_type == RuleType.STRING:
+        return isinstance(value, str)
+    if expected_type == RuleType.NUMBER:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected_type == RuleType.INTEGER:
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == RuleType.BOOLEAN:
+        return isinstance(value, bool)
+    if expected_type == RuleType.ARRAY:
+        return isinstance(value, list)
+    if expected_type == RuleType.OBJECT:
+        return isinstance(value, dict)
+    if expected_type == RuleType.DATE:
+        if isinstance(value, str):
+            try:
+                parse_iso_date(value)
+                return True
+            except ValueError:
+                return False
+        return isinstance(value, (datetime, date))
+    return True
+
+
+def parse_iso_date(value: str) -> datetime:
+    try:
+        if value.endswith("Z"):
+            value = value[:-1] + "+00:00"
+        return datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        raise ValueError(f"Invalid ISO 8601 date: {value}")
+
+
+def validate_email(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+    if len(value) > 254:
+        return False
+    return bool(re.match(pattern, value))
+
+
+def validate_url(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        result = urlparse(value)
+        return all([result.scheme, result.netloc]) and result.scheme in ("http", "https", "ftp", "ftps")
+    except Exception:
+        return False
+
+
+def validate_phone(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = re.sub(r'[\s\-\(\)]', '', value)
+    if cleaned.startswith('+86'):
+        cleaned = cleaned[3:]
+    elif cleaned.startswith('86'):
+        cleaned = cleaned[2:]
+    pattern = r'^1[3-9]\d{9}$'
+    return bool(re.match(pattern, cleaned))
+
+
+def validate_id_card(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    if len(value) != 18:
+        return False
+    if not re.match(r'^\d{17}[\dXx]$', value):
+        return False
+
+    weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2]
+    check_codes = ['1', '0', 'X', '9', '8', '7', '6', '5', '4', '3', '2']
+
+    total = 0
+    for i in range(17):
+        total += int(value[i]) * weights[i]
+
+    remainder = total % 11
+    expected = check_codes[remainder]
+
+    return value[17].upper() == expected
+
+
+def normalize_phone(value: str) -> str:
+    cleaned = re.sub(r'[\s\-\(\)]', '', value)
+    if cleaned.startswith('+86'):
+        cleaned = '86' + cleaned[3:]
+    elif not cleaned.startswith('86'):
+        cleaned = '86' + cleaned
+    return cleaned
+
+
+def validate_field(
+    value: Any,
+    rule: ValidationRule,
+    field_path: str,
+    ctx: ValidationContext,
+    parent_data: Optional[Dict[str, Any]] = None,
+) -> None:
+    ctx.check_timeout()
+
+    if value is None:
+        if rule.nullable:
+            return
+        if rule.required:
+            ctx.add_error(field_path, "required", "required")
+        return
+
+    if rule.type is not None:
+        if not check_type(value, rule.type):
+            ctx.add_error(
+                field_path,
+                "type_mismatch",
+                "type",
+                expected_type=rule.type.value,
+                actual_type=get_type_name(value),
+            )
+            return
+
+    _validate_by_type(value, rule, field_path, ctx)
+
+    if rule.custom_expression:
+        _validate_custom_expression(value, rule, field_path, ctx, parent_data)
+
+
+def _validate_by_type(
+    value: Any,
+    rule: ValidationRule,
+    field_path: str,
+    ctx: ValidationContext,
+) -> None:
+    if isinstance(value, str):
+        _validate_string(value, rule, field_path, ctx)
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        _validate_number(value, rule, field_path, ctx)
+    elif isinstance(value, list):
+        _validate_array(value, rule, field_path, ctx)
+    elif isinstance(value, dict):
+        _validate_object(value, rule, field_path, ctx)
+
+
+def _validate_string(
+    value: str,
+    rule: ValidationRule,
+    field_path: str,
+    ctx: ValidationContext,
+) -> None:
+    if rule.min_length is not None and len(value) < rule.min_length:
+        ctx.add_error(field_path, "string_min_length", "min_length", min_length=rule.min_length)
+
+    if rule.max_length is not None and len(value) > rule.max_length:
+        ctx.add_error(field_path, "string_max_length", "max_length", max_length=rule.max_length)
+
+    if rule.pattern:
+        try:
+            if not re.match(rule.pattern, value):
+                ctx.add_error(field_path, "string_pattern", "pattern", pattern=rule.pattern)
+        except re.error:
+            ctx.add_error(field_path, "string_pattern", "pattern", pattern=rule.pattern)
+
+    if rule.enum is not None:
+        if value not in rule.enum:
+            ctx.add_error(
+                field_path,
+                "string_enum",
+                "enum",
+                allowed_values=", ".join(str(v) for v in rule.enum),
+            )
+
+    if rule.format:
+        _validate_format(value, rule.format, field_path, ctx)
+
+    if rule.type == RuleType.DATE:
+        _validate_date(value, rule, field_path, ctx)
+
+
+def _validate_format(
+    value: str,
+    fmt: StringFormat,
+    field_path: str,
+    ctx: ValidationContext,
+) -> None:
+    if fmt == StringFormat.EMAIL:
+        if not validate_email(value):
+            ctx.add_error(field_path, "format_email", "format")
+    elif fmt == StringFormat.URL:
+        if not validate_url(value):
+            ctx.add_error(field_path, "format_url", "format")
+    elif fmt == StringFormat.PHONE:
+        if not validate_phone(value):
+            ctx.add_error(field_path, "format_phone", "format")
+    elif fmt == StringFormat.ID_CARD:
+        if not validate_id_card(value):
+            ctx.add_error(field_path, "format_id_card", "format")
+
+
+def _validate_number(
+    value: float,
+    rule: ValidationRule,
+    field_path: str,
+    ctx: ValidationContext,
+) -> None:
+    if rule.type == RuleType.INTEGER:
+        if isinstance(value, float) and not value.is_integer():
+            ctx.add_error(field_path, "number_integer", "integer")
+
+    if rule.minimum is not None:
+        if value < rule.minimum:
+            ctx.add_error(field_path, "number_min", "minimum", min_value=rule.minimum)
+
+    if rule.exclusive_minimum is not None:
+        if value <= rule.exclusive_minimum:
+            ctx.add_error(field_path, "number_min", "exclusive_minimum", min_value=rule.exclusive_minimum)
+
+    if rule.maximum is not None:
+        if value > rule.maximum:
+            ctx.add_error(field_path, "number_max", "maximum", max_value=rule.maximum)
+
+    if rule.exclusive_maximum is not None:
+        if value >= rule.exclusive_maximum:
+            ctx.add_error(field_path, "number_max", "exclusive_maximum", max_value=rule.exclusive_maximum)
+
+    if rule.multiple_of is not None:
+        if value % rule.multiple_of != 0:
+            ctx.add_error(field_path, "number_multiple_of", "multiple_of", multiple_of=rule.multiple_of)
+
+    if rule.enum is not None:
+        if value not in rule.enum:
+            ctx.add_error(
+                field_path,
+                "string_enum",
+                "enum",
+                allowed_values=", ".join(str(v) for v in rule.enum),
+            )
+
+
+def _validate_array(
+    value: List[Any],
+    rule: ValidationRule,
+    field_path: str,
+    ctx: ValidationContext,
+) -> None:
+    if rule.min_items is not None and len(value) < rule.min_items:
+        ctx.add_error(field_path, "array_min_length", "min_items", min_length=rule.min_items)
+
+    if rule.max_items is not None and len(value) > rule.max_items:
+        ctx.add_error(field_path, "array_max_length", "max_items", max_length=rule.max_items)
+
+    if rule.unique_items:
+        seen = []
+        for item in value:
+            if _is_hashable(item):
+                if item in seen:
+                    ctx.add_error(field_path, "array_unique", "unique_items", duplicate=str(item))
+                    break
+                seen.append(item)
+            else:
+                for s in seen:
+                    if s == item:
+                        ctx.add_error(field_path, "array_unique", "unique_items", duplicate=str(item))
+                        break
+                else:
+                    seen.append(item)
+                    continue
+                break
+
+    if rule.items is not None:
+        ctx.push_depth()
+        try:
+            for i, item in enumerate(value):
+                item_path = f"{field_path}[{i}]"
+                validate_field(item, rule.items, item_path, ctx, None)
+        finally:
+            ctx.pop_depth()
+
+
+def _is_hashable(obj: Any) -> bool:
+    try:
+        hash(obj)
+        return True
+    except TypeError:
+        return False
+
+
+def _validate_object(
+    value: Dict[str, Any],
+    rule: ValidationRule,
+    field_path: str,
+    ctx: ValidationContext,
+) -> None:
+    if rule.properties is not None:
+        ctx.push_depth()
+        try:
+            for field_name, field_rule in rule.properties.items():
+                child_path = f"{field_path}.{field_name}" if field_path else field_name
+                field_value = value.get(field_name)
+
+                if field_name not in value:
+                    if field_rule.required:
+                        if not _check_dependency_skip(field_name, field_rule, rule, value, ctx, child_path):
+                            ctx.add_error(child_path, "required", "required")
+                    continue
+
+                validate_field(field_value, field_rule, child_path, ctx, value)
+
+            if rule.dependencies:
+                _validate_dependencies(value, rule.dependencies, field_path, ctx, rule)
+        finally:
+            ctx.pop_depth()
+
+
+def _check_dependency_skip(
+    field_name: str,
+    field_rule: ValidationRule,
+    object_rule: ValidationRule,
+    data: Dict[str, Any],
+    ctx: ValidationContext,
+    field_path: str,
+) -> bool:
+    if not object_rule.dependencies:
+        return False
+
+    for dep in object_rule.dependencies:
+        if dep.required_field == field_name:
+            dep_value = data.get(dep.field)
+            if dep_value != dep.value:
+                return True
+    return False
+
+
+def _validate_dependencies(
+    data: Dict[str, Any],
+    dependencies: List[Any],
+    field_path: str,
+    ctx: ValidationContext,
+    object_rule: ValidationRule,
+) -> None:
+    for dep in dependencies:
+        dep_field = dep.field
+        dep_value = dep.value
+        required_field = dep.required_field
+
+        current_value = data.get(dep_field)
+        if current_value == dep_value:
+            if required_field not in data or data[required_field] is None:
+                full_path = f"{field_path}.{required_field}" if field_path else required_field
+                ctx.add_error(
+                    full_path,
+                    "field_dependency",
+                    "dependencies",
+                    dep_field=dep_field,
+                    dep_value=str(dep_value),
+                )
+
+
+def _validate_date(
+    value: str,
+    rule: ValidationRule,
+    field_path: str,
+    ctx: ValidationContext,
+) -> None:
+    try:
+        dt = parse_iso_date(value)
+    except ValueError:
+        ctx.add_error(field_path, "date_format", "type")
+        return
+
+    if rule.min_date:
+        try:
+            min_dt = parse_iso_date(rule.min_date)
+            if dt < min_dt:
+                ctx.add_error(field_path, "date_min", "min_date", min_date=rule.min_date)
+        except ValueError:
+            pass
+
+    if rule.max_date:
+        try:
+            max_dt = parse_iso_date(rule.max_date)
+            if dt > max_dt:
+                ctx.add_error(field_path, "date_max", "max_date", max_date=rule.max_date)
+        except ValueError:
+            pass
+
+
+def _validate_custom_expression(
+    value: Any,
+    rule: ValidationRule,
+    field_path: str,
+    ctx: ValidationContext,
+    parent_data: Optional[Dict[str, Any]],
+) -> None:
+    try:
+        result = safe_eval_expression(
+            rule.custom_expression or "",
+            value=value,
+            data=parent_data or {},
+        )
+        if not result:
+            ctx.add_error(
+                field_path,
+                "custom_expression",
+                "custom_expression",
+                expression=rule.custom_expression,
+            )
+    except ExpressionError as e:
+        ctx.add_error(
+            field_path,
+            "expression_invalid",
+            "custom_expression",
+            error=str(e),
+        )
+
+
+def validate_data(
+    data: Dict[str, Any],
+    rules: Dict[str, ValidationRule],
+    language: str = "zh",
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    timeout: float = DEFAULT_VALIDATION_TIMEOUT,
+) -> Tuple[bool, List[ValidationErrorItem]]:
+    ctx = ValidationContext(language=language, max_depth=max_depth, timeout=timeout)
+
+    try:
+        object_rule = ValidationRule(
+            type=RuleType.OBJECT,
+            properties=rules,
+        )
+        validate_field(data, object_rule, "", ctx)
+    except TimeoutError:
+        ctx.add_error("", "validation_timeout", "timeout")
+    except ValueError as e:
+        if "Max depth exceeded" in str(e):
+            ctx.add_error("", "max_depth_exceeded", "max_depth", max_depth=max_depth)
+        else:
+            raise
+
+    return len(ctx.errors) == 0, ctx.errors
+
+
+async def validate_data_async(
+    data: Dict[str, Any],
+    rules: Dict[str, ValidationRule],
+    language: str = "zh",
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    timeout: float = DEFAULT_VALIDATION_TIMEOUT,
+) -> Tuple[bool, List[ValidationErrorItem]]:
+    import asyncio
+    return await asyncio.to_thread(
+        validate_data,
+        data,
+        rules,
+        language,
+        max_depth,
+        timeout,
+    )
