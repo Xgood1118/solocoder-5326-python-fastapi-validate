@@ -91,6 +91,123 @@ def path_exists(data: Any, path: Union[str, List[PathSegment]]) -> bool:
     return exists
 
 
+def _is_array_index(seg: PathSegment) -> bool:
+    return isinstance(seg, int) or (isinstance(seg, str) and seg.isdigit())
+
+
+def _set_nested_rule(
+    rules_dict: Dict[str, Any],
+    segments: List[PathSegment],
+    rule: ValidationRule,
+) -> None:
+    if not segments:
+        return
+
+    current = rules_dict
+    for i, seg in enumerate(segments[:-1]):
+        next_seg = segments[i + 1]
+
+        if isinstance(seg, int) or (isinstance(seg, str) and seg.isdigit()):
+            idx = int(seg) if isinstance(seg, str) else seg
+            if "items" not in current:
+                current["items"] = {}
+            current = current["items"]
+            if not isinstance(current, dict):
+                break
+            continue
+
+        seg_str = str(seg)
+        if seg_str not in current:
+            if isinstance(next_seg, int) or (isinstance(next_seg, str) and str(next_seg).isdigit()):
+                current[seg_str] = {"type": "array", "items": {}}
+            else:
+                current[seg_str] = {"type": "object", "properties": {}}
+        else:
+            if "properties" not in current[seg_str] and isinstance(next_seg, str) and not str(next_seg).isdigit():
+                current[seg_str]["properties"] = {}
+            if "items" not in current[seg_str] and (isinstance(next_seg, int) or str(next_seg).isdigit()):
+                current[seg_str]["items"] = {}
+
+        if isinstance(next_seg, int) or str(next_seg).isdigit():
+            current = current[seg_str].get("items", {})
+        else:
+            current = current[seg_str].get("properties", {})
+
+    last_seg = segments[-1]
+    last_seg_str = str(last_seg)
+
+    if isinstance(last_seg, int) or last_seg_str.isdigit():
+        current["type"] = "array"
+        current["items"] = rule.model_dump(mode="json")
+    else:
+        current[last_seg_str] = rule.model_dump(mode="json")
+
+
+def _merge_rules_dict(target: Dict[str, Any], source: Dict[str, Any]) -> Dict[str, Any]:
+    for key, src_val in source.items():
+        if key not in target:
+            target[key] = src_val
+        else:
+            tgt_val = target[key]
+            if isinstance(tgt_val, dict) and isinstance(src_val, dict):
+                if "properties" in src_val or "items" in src_val or "type" in src_val:
+                    if "properties" in src_val and "properties" in tgt_val:
+                        _merge_rules_dict(tgt_val["properties"], src_val["properties"])
+                    elif "properties" in src_val:
+                        tgt_val["properties"] = src_val["properties"]
+                    if "items" in src_val and "items" in tgt_val:
+                        if isinstance(tgt_val["items"], dict) and isinstance(src_val["items"], dict):
+                            _merge_rules_dict(tgt_val["items"], src_val["items"])
+                    elif "items" in src_val:
+                        tgt_val["items"] = src_val["items"]
+                    for k in ("type", "required", "nullable", "min_length", "max_length",
+                              "pattern", "enum", "format", "minimum", "maximum",
+                              "exclusive_minimum", "exclusive_maximum", "multiple_of",
+                              "min_items", "max_items", "unique_items", "min_date", "max_date",
+                              "custom_expression", "description", "dependencies"):
+                        if k in src_val and k not in tgt_val:
+                            tgt_val[k] = src_val[k]
+    return target
+
+
+def expand_flat_rules(flat_rules: Dict[str, ValidationRule]) -> Dict[str, ValidationRule]:
+    direct_rules: Dict[str, ValidationRule] = {}
+    path_rules: Dict[str, ValidationRule] = {}
+
+    for key, rule in flat_rules.items():
+        if "." in key or "[" in key:
+            path_rules[key] = rule
+        else:
+            direct_rules[key] = rule
+
+    if not path_rules:
+        return direct_rules
+
+    expanded_dict: Dict[str, Any] = {}
+    for key, rule in path_rules.items():
+        segments = parse_path(key)
+        if not segments:
+            continue
+        _set_nested_rule(expanded_dict, segments, rule)
+
+    for key, rule in direct_rules.items():
+        if key in expanded_dict:
+            existing = expanded_dict[key]
+            merged = {**rule.model_dump(mode="json"), **existing}
+            expanded_dict[key] = merged
+        else:
+            expanded_dict[key] = rule.model_dump(mode="json")
+
+    result: Dict[str, ValidationRule] = {}
+    for key, val in expanded_dict.items():
+        if isinstance(val, dict):
+            result[key] = ValidationRule(**val)
+        else:
+            result[key] = val
+
+    return result
+
+
 class ValidationContext:
     def __init__(
         self,
@@ -616,9 +733,10 @@ def validate_data(
     ctx = ValidationContext(language=language, max_depth=max_depth, timeout=timeout)
 
     try:
+        expanded_rules = expand_flat_rules(rules)
         object_rule = ValidationRule(
             type=RuleType.OBJECT,
-            properties=rules,
+            properties=expanded_rules,
         )
         validate_field(data, object_rule, "", ctx)
     except TimeoutError:

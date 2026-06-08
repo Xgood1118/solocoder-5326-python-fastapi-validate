@@ -1,1 +1,1 @@
-rules 里写 "user.address.city" 这种点号路径当 key 还是不起效，POST /api/v1/validate 传嵌套 data 进去校验一直报 required 没过。R1 加的那些 parse_path、get_value_by_path 函数看起来只接到了字段依赖那一块，主校验流程还是把 rules 的 key 当字面字段名直接 value.get 在取，根本没按点号路径去取嵌套值。检查修复一下。
+rules 里写 "user.address.city" 这种点号路径当 key 还是不起效，POST /api/v1/validate 传嵌套 data 进去校验一直报 required 没过。根本没按点号路径去取嵌套值。检查修复一下。
